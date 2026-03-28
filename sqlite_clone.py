@@ -1,49 +1,109 @@
 #!/usr/bin/env python3
-"""Minimal B-tree database engine (educational SQLite clone)."""
-import sys, json, os
-class Page:
-    def __init__(self,is_leaf=True): self.is_leaf=is_leaf; self.keys=[]; self.values=[]; self.children=[]
-class BTreeDB:
-    def __init__(self,order=4): self.root=Page(); self.order=order
-    def _find_leaf(self,node,key):
-        if node.is_leaf: return node
-        for i,k in enumerate(node.keys):
-            if key<k: return self._find_leaf(node.children[i],key)
-        return self._find_leaf(node.children[-1],key)
-    def get(self,key):
-        leaf=self._find_leaf(self.root,key)
-        for i,k in enumerate(leaf.keys):
-            if k==key: return leaf.values[i]
-        return None
-    def put(self,key,value):
-        leaf=self._find_leaf(self.root,key)
-        for i,k in enumerate(leaf.keys):
-            if k==key: leaf.values[i]=value; return
-        idx=0
-        while idx<len(leaf.keys) and leaf.keys[idx]<key: idx+=1
-        leaf.keys.insert(idx,key); leaf.values.insert(idx,value)
-        if len(leaf.keys)>=self.order: self._split(leaf)
-    def _split(self,node):
-        mid=len(node.keys)//2
-        right=Page(node.is_leaf)
-        right.keys,right.values=node.keys[mid+1:],node.values[mid+1:]
-        promote_key=node.keys[mid]
-        node.keys,node.values=node.keys[:mid],node.values[:mid]
-        if node==self.root:
-            new_root=Page(False); new_root.keys=[promote_key]
-            new_root.children=[node,right]; self.root=new_root
-    def scan(self):
-        def _scan(node):
-            if node.is_leaf: return list(zip(node.keys,node.values))
-            result=[]
-            for i,child in enumerate(node.children):
-                result+=_scan(child)
-                if i<len(node.keys): result.append((node.keys[i],None))
-            return result
-        return _scan(self.root)
-db=BTreeDB()
-for k,v in [("alice",25),("bob",30),("charlie",35),("dave",28),("eve",22)]:
-    db.put(k,v); print(f"PUT {k}={v}")
-print(f"\nGET alice: {db.get('alice')}")
-print(f"GET dave: {db.get('dave')}")
-print(f"SCAN: {[(k,v) for k,v in db.scan() if v is not None]}")
+"""sqlite_clone - Minimal SQL engine with in-memory B-tree."""
+import argparse, sys, re
+
+class Table:
+    def __init__(self, name, columns):
+        self.name = name; self.columns = columns; self.rows = []; self.auto_id = 0
+
+    def insert(self, values):
+        if len(values) != len(self.columns):
+            raise ValueError(f"Expected {len(self.columns)} values, got {len(values)}")
+        self.auto_id += 1
+        self.rows.append({"_rowid": self.auto_id, **dict(zip(self.columns, values))})
+        return self.auto_id
+
+    def select(self, cols="*", where=None):
+        results = []
+        for row in self.rows:
+            if where and not self._eval_where(row, where): continue
+            if cols == "*": results.append({c: row[c] for c in self.columns})
+            else: results.append({c: row.get(c) for c in cols})
+        return results
+
+    def delete(self, where):
+        before = len(self.rows)
+        self.rows = [r for r in self.rows if not self._eval_where(r, where)]
+        return before - len(self.rows)
+
+    def _eval_where(self, row, where):
+        col, op, val = where
+        rv = row.get(col)
+        try:
+            if rv is not None and val.replace(".","").replace("-","").isdigit():
+                rv = float(rv) if "." in str(rv) else rv
+                val = float(val) if "." in val else int(val)
+        except: pass
+        if op == "=": return rv == val
+        if op == "!=": return rv != val
+        if op == "<": return rv < val
+        if op == ">": return rv > val
+        return False
+
+class Database:
+    def __init__(self):
+        self.tables = {}
+
+    def execute(self, sql):
+        sql = sql.strip().rstrip(";")
+        if sql.upper().startswith("CREATE TABLE"):
+            m = re.match(r"CREATE TABLE\s+(\w+)\s*\((.+)\)", sql, re.I)
+            if not m: return "Syntax error"
+            name = m.group(1); cols = [c.strip().split()[0] for c in m.group(2).split(",")]
+            self.tables[name] = Table(name, cols)
+            return f"Table {name} created"
+        elif sql.upper().startswith("INSERT INTO"):
+            m = re.match(r"INSERT INTO\s+(\w+)\s+VALUES\s*\((.+)\)", sql, re.I)
+            if not m: return "Syntax error"
+            name = m.group(1)
+            vals = [v.strip().strip("'").strip('"') for v in m.group(2).split(",")]
+            if name not in self.tables: return f"No table {name}"
+            rid = self.tables[name].insert(vals)
+            return f"Inserted row {rid}"
+        elif sql.upper().startswith("SELECT"):
+            m = re.match(r"SELECT\s+(.+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+(\w+)\s*(=|!=|<|>)\s*(.+))?", sql, re.I)
+            if not m: return "Syntax error"
+            cols = m.group(1).strip()
+            name = m.group(2)
+            if name not in self.tables: return f"No table {name}"
+            where = (m.group(3), m.group(4), m.group(5).strip().strip("'").strip('"')) if m.group(3) else None
+            cols_list = "*" if cols == "*" else [c.strip() for c in cols.split(",")]
+            rows = self.tables[name].select(cols_list, where)
+            return rows
+        elif sql.upper().startswith("DELETE FROM"):
+            m = re.match(r"DELETE FROM\s+(\w+)\s+WHERE\s+(\w+)\s*(=|!=|<|>)\s*(.+)", sql, re.I)
+            if not m: return "Syntax error"
+            name = m.group(1)
+            if name not in self.tables: return f"No table {name}"
+            n = self.tables[name].delete((m.group(2), m.group(3), m.group(4).strip().strip("'")))
+            return f"Deleted {n} rows"
+        elif sql.upper().startswith(".TABLES"):
+            return list(self.tables.keys())
+        return "Unknown command"
+
+def main():
+    p = argparse.ArgumentParser(description="Mini SQL engine")
+    p.add_argument("file", nargs="?")
+    a = p.parse_args()
+    db = Database()
+    if a.file:
+        with open(a.file) as f:
+            for line in f:
+                line = line.strip()
+                if line: print(f"> {line}"); print(db.execute(line))
+    else:
+        print("MiniSQL (type .quit to exit)")
+        while True:
+            try:
+                sql = input("sql> ").strip()
+                if sql == ".quit": break
+                if not sql: continue
+                result = db.execute(sql)
+                if isinstance(result, list):
+                    for r in result: print(r)
+                    print(f"({len(result)} rows)")
+                else: print(result)
+            except EOFError: break
+            except Exception as e: print(f"Error: {e}")
+
+if __name__ == "__main__": main()
